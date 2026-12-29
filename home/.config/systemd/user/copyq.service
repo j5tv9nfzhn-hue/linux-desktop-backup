@@ -1,0 +1,14 @@
+[Unit]
+Description=CopyQ clipboard manager
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=forking
+ExecStart=/usr/bin/copyq --start-server hide
+PIDFile=/home/__USER__/.config/copyq/copyq.lock
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

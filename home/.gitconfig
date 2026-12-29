@@ -1,0 +1,11 @@
+[credential "https://github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
+[credential "https://gist.github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
+[user]
+	name = Nekoha Shizuku
+	email = 338398644+j5tv9nfzhn-hue@users.noreply.github.com
+[init]
+	defaultBranch = main

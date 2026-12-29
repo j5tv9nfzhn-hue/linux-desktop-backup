@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=在终端中运行脚本
+Comment=在新终端窗口中运行 shell 脚本，结束后保留窗口
+Exec=/home/__USER__/.local/bin/run-in-terminal.sh %f
+Icon=utilities-terminal
+Terminal=false
+MimeType=application/x-shellscript;text/x-shellscript;
+NoDisplay=true

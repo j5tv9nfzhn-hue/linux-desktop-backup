@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Capy
+Terminal=false
+StartupWMClass=capy
+Comment=Capy runs your coding agents in the cloud.
+MimeType=x-scheme-handler/capy;
+Categories=Development;
+Exec="/home/__USER__/Applications/capy-0.14.1-x86_64.AppImage" %U
+Icon=capy
+X-AppImage-Path=/home/__USER__/Applications/capy-0.14.1-x86_64.AppImage

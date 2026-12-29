@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=应用安装与快捷方式
+Comment=安装 AppImage，或为已安装的应用创建桌面快捷方式
+Exec=/home/__USER__/.local/bin/app-manager-gui
+Icon=system-software-install
+Terminal=false
+Categories=Utility;

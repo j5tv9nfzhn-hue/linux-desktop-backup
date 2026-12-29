@@ -1,0 +1,1855 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Linux 程序管理器（Geek Uninstaller 风格，Tkinter）
+
+功能：
+  - 快速列出已安装程序：APT（含残留配置）、Flatpak、Snap、本地程序（~/Applications）
+  - 显示每个程序及总体的磁盘占用，可按名称 / 类型 / 分类 / 版本 / 大小排序
+  - 风险归类：可安全清理（残留配置、无依赖的自动安装包）、用户考虑项、风险项（系统关键/被大量依赖）
+  - 卸载 / 完全卸载（清除配置、残留与数据）/ 强制删除（绕过卸载脚本直接清除）
+  - 深色模式适配：跟随系统 / 浅色 / 深色，一键全局切换并记忆
+  - 启动即显示本地缓存，后台线程刷新；搜索实时过滤（80ms 防抖）
+
+入口：
+  linux-app-manager
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+HOME = os.path.expanduser("~")
+APP_DIR = os.path.join(HOME, "Applications")
+APPS_DIR = os.path.join(HOME, ".local", "share", "applications")
+ICON_DIR = os.path.join(HOME, ".local", "share", "icons", "hicolor", "512x512", "apps")
+CACHE_DIR = os.path.join(HOME, ".cache", "linux-app-manager")
+CACHE_FILE = os.path.join(CACHE_DIR, "index.json")
+SETTINGS_DIR = os.path.join(HOME, ".config", "linux-app-manager")
+SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
+FLATPAK_SYS = "/var/lib/flatpak"
+CACHE_VERSION = 3
+
+TYPE_LABEL = {"apt": "APT", "flatpak": "Flatpak", "snap": "Snap", "local": "本地"}
+CAT_LABEL = {"safe": "可安全清理", "consider": "用户考虑项", "risky": "风险项"}
+CAT_ORDER = {"safe": 0, "consider": 1, "risky": 2}
+
+# 系统关键软件包（删除可能导致系统/桌面无法正常工作）
+CRITICAL_PATTERNS = [re.compile(p) for p in (
+    r"^linux-(image|headers|modules|generic|main-modules|firmware)", r"^firmware-linux", r"^linux-firmware$",
+    r"^grub", r"^shim", r"^systemd", r"^udev$", r"^dbus", r"^xorg", r"^xserver", r"^x11-", r"^xinit",
+    r"^lightdm", r"^gdm", r"^sddm", r"^xfce4", r"^xfwm4", r"^xfdesktop4", r"^xfconf", r"^thunar", r"^libxfce4",
+    r"^libc6", r"^libc-bin", r"^libc-dev", r"^libgtk-3", r"^libgtk-4", r"^libgdk", r"^libglib", r"^libstdc",
+    r"^libgcc", r"^libpam", r"^libsystemd", r"^apt$", r"^dpkg", r"^libapt", r"^bash$", r"^coreutils$", r"^dash$",
+    r"^sudo$", r"^passwd$", r"^login$", r"^adduser$", r"^network-manager", r"^modemmanager", r"^wpasupplicant",
+    r"^zorin-", r"^ubuntu-", r"^plymouth", r"^initramfs", r"^snapd", r"^flatpak$", r"^policykit", r"^pkexec$",
+    r"^pulseaudio", r"^pipewire", r"^wireplumber", r"^mesa", r"^libgl", r"^libegl", r"^libdrm", r"^python3$",
+)]
+PROTECTED_ORPHAN_PATTERNS = [re.compile(p) for p in (
+    r"^linux-", r"^firmware-linux", r"^linux-firmware$", r".*-modules$", r".*-kernel$",
+)]
+
+# ---------------------------------------------------------------- 主题配色
+
+LIGHT = {
+    "bg": "#f4f4f6", "panel": "#ffffff", "fg": "#1c1c1e", "muted": "#55555c",
+    "field_bg": "#ffffff", "field_fg": "#1c1c1e", "select_bg": "#2f6fd0", "select_fg": "#ffffff",
+    "btn_bg": "#e6e6eb", "btn_active": "#d5d5dc", "btn_pressed": "#c6c6cf", "btn_fg": "#1c1c1e",
+    "heading_bg": "#dedee5", "heading_fg": "#1c1c1e", "heading_active": "#cfcfd8",
+    "border": "#c4c4cc", "trough": "#dcdce2",
+    "safe_fg": "#15653a", "safe_bg": "#e6f5ec",
+    "consider_fg": "#855400", "consider_bg": "#fff5e0",
+    "risky_fg": "#a8241c", "risky_bg": "#fdebe9",
+    "log_bg": "#ffffff", "log_fg": "#1c1c1e",
+}
+
+DARK = {
+    "bg": "#1d1e21", "panel": "#26282c", "fg": "#e6e6e8", "muted": "#a3a7ae",
+    "field_bg": "#2b2d31", "field_fg": "#e6e6e8", "select_bg": "#3b6fd4", "select_fg": "#ffffff",
+    "btn_bg": "#33363b", "btn_active": "#43474e", "btn_pressed": "#50555d", "btn_fg": "#e6e6e8",
+    "heading_bg": "#2f3237", "heading_fg": "#e6e6e8", "heading_active": "#3c4046",
+    "border": "#484c54", "trough": "#2b2d31",
+    "safe_fg": "#7ee2a8", "safe_bg": "#1b3327",
+    "consider_fg": "#ffcf7a", "consider_bg": "#3a2f16",
+    "risky_fg": "#ff8a80", "risky_bg": "#3b1e1c",
+    "log_bg": "#26282c", "log_fg": "#e6e6e8",
+}
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def save_settings(data):
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def system_is_dark():
+    """检测系统当前是否为深色主题（XFCE / GNOME / GTK_THEME）。"""
+    try:
+        out = subprocess.check_output(["xfconf-query", "-c", "xsettings", "-p", "/Net/ThemeName"],
+                                      stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
+        if out:
+            return "dark" in out.lower()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        out = subprocess.check_output(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                                      stderr=subprocess.DEVNULL, text=True, timeout=2).strip().lower()
+        if out and "error" not in out:
+            return "dark" in out
+    except Exception:  # noqa: BLE001
+        pass
+    return "dark" in os.environ.get("GTK_THEME", "").lower()
+
+
+def desktop_dir():
+    try:
+        out = subprocess.check_output(["xdg-user-dir", "DESKTOP"], stderr=subprocess.DEVNULL, text=True).strip()
+        if out:
+            return out
+    except Exception:  # noqa: BLE001
+        pass
+    return os.path.join(HOME, "Desktop")
+
+
+DESKTOP_DIR = desktop_dir()
+
+
+def _has_passwordless_sudo():
+    try:
+        r = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+PRIV = ["sudo", "-n"] if _has_passwordless_sudo() else (["pkexec"] if shutil.which("pkexec") else [])
+
+
+def run(cmd, timeout=600):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        class _R:
+            returncode = 127
+            stdout = ""
+            stderr = str(e)
+        return _R()
+
+
+def human_size(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            if unit == "B":
+                return f"{int(n)} B"
+            return f"{n:.1f} {unit}"
+        n /= 1024.0
+
+
+def parse_size_text(s):
+    """解析 flatpak 的 '352.1 MB' 这类文本为字节数。"""
+    if not s:
+        return 0
+    s = s.replace("\u00a0", " ").strip()
+    m = re.match(r"([\d.,]+)\s*([KMGTP]?i?B)?", s)
+    if not m:
+        return 0
+    try:
+        num = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return 0
+    unit = (m.group(2) or "B").upper().replace("IB", "B")
+    mult = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}.get(unit, 1)
+    return int(num * mult)
+
+
+# ---------------------------------------------------------------- 程序收集
+
+def _parse_dep_names(field):
+    names = set()
+    for clause in (field or "").split(","):
+        for alt in clause.split("|"):
+            name = re.sub(r"\(.*?\)|\[.*?\]", "", alt).strip().split(":")[0].strip()
+            if name:
+                names.add(name)
+    return names
+
+
+def _load_auto_installed():
+    auto = set()
+    try:
+        with open("/var/lib/apt/extended_states", "r", encoding="utf-8", errors="ignore") as f:
+            for block in f.read().split("\n\n"):
+                m = re.search(r"^Package: (.+)$", block, re.M)
+                if m:
+                    auto.add(m.group(1).strip()) if "Auto-Installed: 1" in block else None
+    except OSError:
+        pass
+    return auto
+
+
+def collect_apt():
+    out = []
+    fmt = ("${Package}\\t${binary:Package}\\t${Version}\\t${Installed-Size}\\t${binary:Summary}\\t${db:Status-Abbrev}"
+           "\\t${Essential}\\t${Priority}\\t${Depends}\\t${Pre-Depends}\\t${Recommends}\\n")
+    r = run(["dpkg-query", "-W", "-f=" + fmt], timeout=60)
+    if r.returncode != 0 and not r.stdout:
+        return out
+
+    raw = []
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 11:
+            parts += [""] * (11 - len(parts))
+        raw.append(parts)
+
+    # 第一遍：安装状态、依赖图（依赖图按包名维度计算）
+    installed = {}
+    auto_set = _load_auto_installed()
+    for parts in raw:
+        pkg, binpkg, ver, isize, summary, status, ess, pri, dep, predep, rec = parts[:11]
+        if not status.strip().startswith("ii"):
+            continue
+        installed[pkg] = {
+            "ver": ver, "isize": isize, "summary": summary.strip(), "ess": ess.strip(),
+            "pri": pri.strip(), "deps": _parse_dep_names(dep) | _parse_dep_names(predep) | _parse_dep_names(rec),
+        }
+
+    # 第二遍：从手动安装的包出发计算可达依赖（含 Recommends），其余自动安装包视为可安全清理
+    manual = [p for p in installed if p not in auto_set]
+    reachable = set(manual)
+    stack = list(manual)
+    while stack:
+        p = stack.pop()
+        for d in installed.get(p, {}).get("deps", ()):
+            if d in installed and d not in reachable:
+                reachable.add(d)
+                stack.append(d)
+    rdep = {}
+    for p, info in installed.items():
+        for d in info["deps"]:
+            if d in installed:
+                rdep[d] = rdep.get(d, 0) + 1
+
+    # 多架构同名包（如 libc6:amd64 与 libc6:i386）统计，用于显示名去重
+    name_count = {}
+    for parts in raw:
+        if parts[5].strip()[:2] in ("ii", "rc"):
+            name_count[parts[0]] = name_count.get(parts[0], 0) + 1
+
+    for parts in raw:
+        pkg, binpkg = parts[0], parts[1] or parts[0]
+        ver, isize, summary, status = parts[2], parts[3], parts[4], parts[5]
+        status = status.strip()
+        try:
+            size = int(isize) * 1024
+        except ValueError:
+            size = 0
+        disp = binpkg if name_count.get(pkg, 0) > 1 else pkg
+        if status.startswith("ii"):
+            cat, why = classify_apt(pkg, installed.get(pkg, {}), rdep, reachable, auto_set)
+            out.append({
+                "id": binpkg, "name": disp, "type": "apt", "version": ver,
+                "size": size, "desc": summary.strip(), "extra": "installed",
+                "cat": cat, "why": why,
+            })
+        elif status.startswith("rc"):
+            out.append({
+                "id": binpkg, "name": disp, "type": "apt", "version": "—",
+                "size": 0, "desc": "已卸载但保留配置文件（残留）", "extra": "rc",
+                "cat": "safe", "why": "已卸载程序的残留配置文件，清理不会影响现有程序",
+            })
+    return out
+
+
+def classify_apt(pkg, info, rdep, reachable, auto_set):
+    ess = info.get("ess", "")
+    pri = info.get("pri", "")
+    if ess == "yes":
+        return "risky", "系统基础组件（Essential），删除会导致系统损坏"
+    if pri == "required":
+        return "risky", "系统必需组件（Priority: required）"
+    for pat in CRITICAL_PATTERNS:
+        if pat.search(pkg):
+            return "risky", "系统/桌面关键组件，删除可能影响系统或桌面运行"
+    n = rdep.get(pkg, 0)
+    if n >= 8:
+        return "risky", f"被 {n} 个已安装程序依赖，删除可能连带破坏其他程序"
+    is_orphan = pkg in auto_set and pkg not in reachable
+    if is_orphan and not any(p.search(pkg) for p in PROTECTED_ORPHAN_PATTERNS):
+        return "safe", "自动安装且已无程序依赖，可安全清理"
+    if pkg in auto_set:
+        return "consider", "自动安装的依赖组件（正被其他程序使用）"
+    return "consider", "手动安装的软件包，请确认是否仍需要"
+
+
+def collect_flatpak():
+    out = []
+    if not shutil.which("flatpak"):
+        return out
+    r = run(["flatpak", "list", "--app", "--columns=name,application,version,size,installation"], timeout=60)
+    if r.returncode != 0:
+        return out
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        name, app_id, ver, size_txt, inst = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3], parts[4].strip()
+        if not app_id:
+            continue
+        out.append({
+            "id": app_id, "name": name or app_id, "type": "flatpak", "version": ver or "—",
+            "size": parse_size_text(size_txt), "desc": f"Flatpak（{inst or 'system'}）",
+            "extra": inst or "system",
+            "cat": "consider", "why": "用户安装的 Flatpak 应用，请确认是否仍需要",
+        })
+    return out
+
+
+def collect_snap():
+    out = []
+    if not shutil.which("snap"):
+        return out
+    snapdir = "/var/lib/snapd/snaps"
+    try:
+        if not os.path.isdir(snapdir) or not any(f.endswith(".snap") for f in os.listdir(snapdir)):
+            return out
+    except OSError:
+        return out
+    r = run(["snap", "list"], timeout=60)
+    if r.returncode != 0:
+        return out
+    lines = r.stdout.splitlines()
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name, ver = parts[0], parts[1]
+        size = 0
+        try:
+            if os.path.isdir(snapdir):
+                for fn in os.listdir(snapdir):
+                    if fn.startswith(name + "_") and fn.endswith(".snap"):
+                        size += os.path.getsize(os.path.join(snapdir, fn))
+        except OSError:
+            pass
+        out.append({
+            "id": name, "name": name, "type": "snap", "version": ver,
+            "size": size, "desc": "Snap 包", "extra": "",
+            "cat": "consider", "why": "用户安装的 Snap 应用，请确认是否仍需要",
+        })
+    return out
+
+
+def _strip_suffixes(base):
+    for suffix in ("-linux-amd64", "-linux-x86_64", "-linux-x64", "-linux-arm64", ".bin"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    return base
+
+
+def _desktop_index():
+    """返回 (按 Exec 路径索引, 按 stem 索引) 的用户 .desktop 映射。"""
+    by_exec, by_stem = {}, {}
+    if not os.path.isdir(APPS_DIR):
+        return by_exec, by_stem
+    for fn in os.listdir(APPS_DIR):
+        if not fn.endswith(".desktop"):
+            continue
+        p = os.path.join(APPS_DIR, fn)
+        try:
+            with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+        except OSError:
+            continue
+        name, comment, exe = None, "", ""
+        for line in txt.splitlines():
+            if line.startswith("Name=") and not name:
+                name = line.split("=", 1)[1].strip()
+            elif line.startswith("Comment=") and not comment:
+                comment = line.split("=", 1)[1].strip()
+            elif line.startswith("Exec=") and not exe:
+                raw = line.split("=", 1)[1].strip()
+                exe = raw.split()[0].strip('"') if raw else ""
+        info = {"name": name, "comment": comment, "desktop": p}
+        if exe:
+            by_exec[os.path.normpath(exe)] = info
+        by_stem[fn[:-8]] = info
+    return by_exec, by_stem
+
+
+def collect_local():
+    out = []
+    if not os.path.isdir(APP_DIR):
+        return out
+    by_exec, by_stem = _desktop_index()
+    for fn in sorted(os.listdir(APP_DIR)):
+        p = os.path.join(APP_DIR, fn)
+        if not os.path.isfile(p):
+            continue
+        try:
+            size = os.path.getsize(p)
+        except OSError:
+            size = 0
+        stem = _strip_suffixes(fn)
+        info = by_exec.get(os.path.normpath(p)) or by_stem.get(stem) or by_stem.get(fn)
+        name = (info or {}).get("name") or stem[:1].upper() + stem[1:]
+        desc = (info or {}).get("comment") or "本地程序（~/Applications）"
+        out.append({
+            "id": p, "name": name, "type": "local", "version": "—",
+            "size": size, "desc": desc, "extra": (info or {}).get("desktop") or "",
+            "cat": "consider", "why": "手动放入 ~/Applications 的本地程序，请确认是否仍需要",
+        })
+    return out
+
+
+def collect_all():
+    results = []
+    lock = threading.Lock()
+
+    def worker(fn):
+        try:
+            items = fn()
+        except Exception:  # noqa: BLE001
+            items = []
+        with lock:
+            results.extend(items)
+
+    threads = [threading.Thread(target=worker, args=(fn,), daemon=True)
+               for fn in (collect_apt, collect_flatpak, collect_snap, collect_local)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+def load_cache():
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("v") == CACHE_VERSION and isinstance(data.get("programs"), list):
+            return data["programs"], data.get("ts", 0)
+    except Exception:  # noqa: BLE001
+        pass
+    return None, 0
+
+
+def save_cache(programs):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"v": CACHE_VERSION, "ts": time.time(), "programs": programs}, f, ensure_ascii=False)
+        os.replace(tmp, CACHE_FILE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------------------------------------------------------------- 磁盘占用扫描（QDirStat 风格）
+
+def pct_bar(pct, width=10):
+    """生成文本进度条 + 百分比，如 ██████░░░░ 61.2%"""
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round(pct / 100.0 * width))
+    return "█" * filled + "░" * (width - filled) + f" {pct:.1f}%"
+
+
+def df_info(path):
+    """读取指定路径所在文件系统的容量信息（字节）。"""
+    r = run(["df", "-B1", "--output=source,size,used,avail,pcent,target", path], timeout=10)
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    if r.returncode == 0 and len(lines) >= 2:
+        parts = lines[-1].split()
+        if len(parts) >= 6:
+            fs, total, used, avail, pcent, target = parts[:6]
+            try:
+                return {"fs": fs, "total": int(total), "used": int(used), "avail": int(avail),
+                        "pcent": int(pcent.rstrip("%")), "target": target}
+            except ValueError:
+                pass
+    r = run(["df", "-B1", path], timeout=10)
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        parts = lines[-1].split()
+        if len(parts) >= 6:
+            try:
+                return {"fs": parts[0], "total": int(parts[1]), "used": int(parts[2]),
+                        "avail": int(parts[3]), "pcent": int(parts[4].rstrip("%")), "target": parts[5]}
+            except ValueError:
+                pass
+    return None
+
+
+def du_scan(root, progress=None, proc_holder=None):
+    """用 du 扫描目录树（不跨文件系统），返回 (root_node, stats)。
+
+    root_node 结构: {path, name, size, dir, children:[...], files, parent}
+    """
+    root = os.path.normpath(root)
+    t0 = time.time()
+    prefix = ["sudo", "-n"] if PRIV == ["sudo", "-n"] else []
+    cmd = prefix + ["du", "-x", "-a", "-B1", "--", root]
+    env = dict(os.environ, LC_ALL="C")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, bufsize=1024 * 256, env=env)
+    if proc_holder is not None:
+        proc_holder.append(proc)
+    nodes = {}
+    count = 0
+    try:
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            size_str, sep, path = line.partition("\t")
+            if not sep:
+                continue
+            try:
+                size = int(size_str)
+            except ValueError:
+                continue
+            nodes[path] = {"path": path, "name": os.path.basename(path) or path, "size": size,
+                           "dir": False, "children": [], "files": 0, "parent": None}
+            count += 1
+            if progress and count % 5000 == 0:
+                progress(count)
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+
+    root_node = nodes.get(root)
+    if root_node is None:
+        root_node = {"path": root, "name": os.path.basename(root) or root, "size": 0,
+                     "dir": True, "children": [], "files": 0, "parent": None}
+        nodes[root] = root_node
+    root_node["dir"] = True
+    for path, node in nodes.items():
+        if path == root:
+            continue
+        parent = nodes.get(os.path.dirname(path)) or root_node
+        node["parent"] = parent
+        parent["children"].append(node)
+        parent["dir"] = True
+
+    # 自底向上累计文件数
+    for node in sorted(nodes.values(), key=lambda n: n["path"].count(os.sep), reverse=True):
+        if not node["dir"]:
+            node["files"] = 1
+        p = node.get("parent")
+        if p is not None:
+            p["files"] += node["files"]
+
+    stats = {"count": count, "elapsed": time.time() - t0, "root": root}
+    return root_node, stats
+
+
+# ---------------------------------------------------------------- 卸载动作
+
+def _kill_processes_by_exe(exe_path):
+    killed = []
+    target = os.path.realpath(exe_path)
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            link = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        if link.endswith(" (deleted)"):
+            link = link[: -len(" (deleted)")]
+        if os.path.realpath(link) == target:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+                killed.append(int(pid))
+            except OSError:
+                pass
+    if killed:
+        time.sleep(1.0)
+        for pid in killed:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    return killed
+
+
+def _rm_path(path, log, use_priv=False):
+    if not os.path.lexists(path):
+        return True
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+        log(f"已删除: {path}")
+        return True
+    except OSError as e:
+        log(f"删除失败 {path}: {e}")
+        if use_priv and PRIV:
+            r = run(PRIV + ["rm", "-rf", path], timeout=120)
+            if r.returncode == 0:
+                log(f"已强制删除: {path}")
+                return True
+            log((r.stderr or r.stdout or "").strip())
+        return False
+
+
+def _run_cmd(cmd, log, timeout=600):
+    log("$ " + " ".join(cmd))
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        log(f"执行失败: {e}")
+        return 127, ""
+    out = ((r.stdout or "") + (r.stderr or "")).strip()
+    if out:
+        lines = [ln for ln in out.splitlines()
+                 if ln.strip() and "(Reading database" not in ln and "\r" not in ln]
+        for line in lines[-30:]:
+            log("  " + line)
+    log("  完成" if r.returncode == 0 else f"  退出码 {r.returncode}")
+    return r.returncode, out
+
+
+def uninstall_programs(progs, mode, log):
+    """批量卸载（按顺序执行），返回是否全部成功。"""
+    all_ok = True
+    total = len(progs)
+    for idx, prog in enumerate(progs, 1):
+        if total > 1:
+            log("")
+            log(f"===== [{idx}/{total}] {prog['name']} =====")
+        try:
+            ok = uninstall_program(prog, mode, log)
+        except Exception as e:  # noqa: BLE001
+            log(f"异常: {e}")
+            ok = False
+        all_ok = all_ok and ok
+    return all_ok
+
+
+def uninstall_program(prog, mode, log):
+    """mode: remove=卸载 / complete=完全卸载 / force=强制删除。返回是否成功。"""
+    typ = prog["type"]
+    pid = prog["id"]
+    ok = True
+    log(f"开始{'卸载' if mode == 'remove' else ('完全卸载' if mode == 'complete' else '强制删除')}：{prog['name']} [{TYPE_LABEL.get(typ, typ)}]")
+
+    if typ == "apt":
+        if mode == "remove":
+            ok = _run_cmd(PRIV + ["apt-get", "remove", "-y", pid], log)[0] == 0
+        elif mode == "complete":
+            ok = _run_cmd(PRIV + ["apt-get", "purge", "-y", pid], log)[0] == 0
+            _run_cmd(PRIV + ["apt-get", "autoremove", "-y"], log)
+            base = pid.split(":")[0]
+            for d in (os.path.join(HOME, ".config", base), os.path.join(HOME, ".cache", base),
+                      os.path.join(HOME, ".local", "share", base)):
+                if os.path.exists(d):
+                    _rm_path(d, log, use_priv=True)
+        else:  # force
+            ok = _run_cmd(PRIV + ["dpkg", "--purge", "--force-all", pid], log)[0] == 0
+            info_dir = "/var/lib/dpkg/info"
+            if os.path.isdir(info_dir):
+                leftovers = [os.path.join(info_dir, f) for f in os.listdir(info_dir) if f.startswith(pid + ".")]
+                if leftovers:
+                    _run_cmd(PRIV + ["rm", "-f"] + leftovers, log)
+            _run_cmd(PRIV + ["apt-get", "autoremove", "-y"], log)
+            base = pid.split(":")[0]
+            for d in (os.path.join(HOME, ".config", base), os.path.join(HOME, ".cache", base),
+                      os.path.join(HOME, ".local", "share", base)):
+                if os.path.exists(d):
+                    _rm_path(d, log, use_priv=True)
+
+    elif typ == "flatpak":
+        inst = prog.get("extra") or "system"
+        base = (PRIV if inst == "system" else []) + ["flatpak", "uninstall", "-y", "--noninteractive"]
+        if inst == "system":
+            base.append("--system")
+        if mode == "remove":
+            ok = _run_cmd(base + [pid], log)[0] == 0
+        elif mode == "complete":
+            ok = _run_cmd(base + ["--delete-data", pid], log)[0] == 0
+            _rm_path(os.path.join(HOME, ".var", "app", pid), log, use_priv=False)
+        else:
+            ok = _run_cmd(base + ["--force-remove", "--delete-data", pid], log)[0] == 0
+            _rm_path(os.path.join(HOME, ".var", "app", pid), log, use_priv=False)
+            _rm_path(os.path.join(FLATPAK_SYS, "app", pid), log, use_priv=True)
+
+    elif typ == "snap":
+        if mode == "remove":
+            ok = _run_cmd(PRIV + ["snap", "remove", pid], log)[0] == 0
+        else:
+            ok = _run_cmd(PRIV + ["snap", "remove", "--purge", pid], log)[0] == 0
+            _rm_path(os.path.join(HOME, "snap", pid), log)
+            if mode == "force" and os.path.isdir("/var/lib/snapd/snaps"):
+                for fn in os.listdir("/var/lib/snapd/snaps"):
+                    if fn.startswith(pid + "_") and fn.endswith(".snap"):
+                        _rm_path(os.path.join("/var/lib/snapd/snaps", fn), log, use_priv=True)
+
+    elif typ == "local":
+        exe = pid
+        if mode == "force":
+            killed = _kill_processes_by_exe(exe)
+            if killed:
+                log(f"已结束进程: {', '.join(map(str, killed))}")
+        base = os.path.basename(exe)
+        stem = _strip_suffixes(base)
+        desktop_ref = prog.get("extra") or ""
+        _rm_path(exe, log)
+        targets = {os.path.join(APPS_DIR, stem + ".desktop"), os.path.join(DESKTOP_DIR, stem + ".desktop")}
+        if desktop_ref:
+            targets.add(desktop_ref)
+            targets.add(os.path.join(DESKTOP_DIR, os.path.basename(desktop_ref)))
+        for t in targets:
+            if os.path.exists(t):
+                _rm_path(t, log)
+        _rm_path(os.path.join(ICON_DIR, stem + ".png"), log)
+        if mode in ("complete", "force"):
+            for d in (os.path.join(HOME, ".config", stem), os.path.join(HOME, ".cache", stem),
+                      os.path.join(HOME, ".local", "share", stem)):
+                if os.path.exists(d):
+                    _rm_path(d, log)
+        try:
+            subprocess.run(["update-desktop-database", APPS_DIR], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        log(f"未知类型: {typ}")
+        ok = False
+    log("卸载流程结束" if ok else "卸载流程结束（有步骤返回非零，请查看上方输出）")
+    return ok
+
+
+# ---------------------------------------------------------------- 主题对话框
+
+class ThemedDialog(tk.Toplevel):
+    """完全跟随应用主题的模态对话框。"""
+
+    def __init__(self, master, pal, title, text, buttons):
+        super().__init__(master)
+        self.pal = pal
+        self.result = None
+        self.title(title)
+        self.configure(bg=pal["bg"])
+        self.resizable(False, False)
+        self.transient(master)
+
+        wrap = ttk.Frame(self, padding=(20, 16, 20, 12))
+        wrap.pack(fill="both", expand=True)
+        if len(text) > 420:
+            box = tk.Text(wrap, wrap="word", width=78, height=18, bg=pal["log_bg"], fg=pal["log_fg"],
+                          insertbackground=pal["fg"], relief="flat", highlightthickness=1,
+                          highlightbackground=pal["border"], highlightcolor=pal["border"], font=("Sans", 10))
+            box.insert("1.0", text)
+            box.configure(state="disabled")
+            box.pack(fill="both", expand=True)
+        else:
+            tk.Label(wrap, text=text, bg=pal["bg"], fg=pal["fg"], justify="left",
+                     wraplength=480, font=("Sans", 10)).pack(anchor="w")
+
+        row = ttk.Frame(wrap)
+        row.pack(fill="x", pady=(14, 0))
+        self.default_value = buttons[0][1] if buttons else None
+        for label, value, style in reversed(buttons):
+            b = ttk.Button(row, text=label, style=style, command=lambda v=value: self._close(v))
+            b.pack(side="right", padx=(8, 0))
+            if value == self.default_value:
+                b.focus_set()
+        self.bind("<Return>", lambda e: self._close(self.default_value))
+        self.bind("<Escape>", lambda e: self._close(False))
+        self.protocol("WM_DELETE_WINDOW", lambda: self._close(False))
+
+        self.update_idletasks()
+        try:
+            mx, my = master.winfo_rootx(), master.winfo_rooty()
+            mw, mh = master.winfo_width(), master.winfo_height()
+            w, h = self.winfo_width(), self.winfo_height()
+            self.geometry(f"+{mx + max(0, (mw - w) // 2)}+{my + max(0, (mh - h) // 3)}")
+        except tk.TclError:
+            pass
+        self.grab_set()
+
+    def _close(self, value):
+        self.result = value
+        self.grab_release()
+        self.destroy()
+
+
+class LogWindow(tk.Toplevel):
+    def __init__(self, master, pal, title):
+        super().__init__(master)
+        self.pal = pal
+        self.title(title)
+        self.geometry("760x420")
+        self.transient(master)
+        self.configure(bg=pal["bg"])
+        frame = ttk.Frame(self, padding=8)
+        frame.pack(fill="both", expand=True)
+        self.text = tk.Text(frame, wrap="word", height=18, state="disabled", font=("Monospace", 10),
+                            bg=pal["log_bg"], fg=pal["log_fg"], insertbackground=pal["fg"],
+                            relief="flat", highlightthickness=1, highlightbackground=pal["border"],
+                            highlightcolor=pal["border"])
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.btn_close = ttk.Button(self, text="关闭", command=self.destroy, state="disabled")
+        self.btn_close.pack(pady=6)
+
+    def apply_theme(self, pal):
+        self.pal = pal
+        self.configure(bg=pal["bg"])
+        self.text.configure(bg=pal["log_bg"], fg=pal["log_fg"], insertbackground=pal["fg"],
+                            highlightbackground=pal["border"], highlightcolor=pal["border"])
+
+    def append(self, line):
+        self.text.configure(state="normal")
+        self.text.insert("end", line + "\n")
+        self.text.see("end")
+        self.text.configure(state="disabled")
+
+    def done(self):
+        try:
+            self.btn_close.configure(state="normal")
+        except tk.TclError:
+            pass
+
+
+# ---------------------------------------------------------------- 主界面
+
+class AppManager(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Linux 程序管理器")
+        self.geometry("1100x680")
+        self.minsize(900, 540)
+
+        self.programs = []
+        self.filtered = []
+        self.sort_col = "name"
+        self.sort_desc = False
+        self.busy = False
+        self.queue = []
+        self.logwin = None
+        self.checked = set()          # 勾选中的程序 key（type:id）
+        self._check_anchor = None     # 复选框锚点行（用于 Shift 连选）
+        self._drag_check = None       # 拖拽刷选状态：True/False/None
+        self._drag_applied = set()
+        self._base_stats = ""
+        # 磁盘占用视图状态
+        self.dqueue = []
+        self.disk_busy = False
+        self.disk_deleting = False
+        self._disk_proc_holder = []
+        self._disk_scan_id = 0
+        self._disk_progress = {"count": 0, "t0": 0.0, "root": ""}
+        self._droot = None
+        self._dnodes = {}
+        self._dpopulated = set()
+        self._disk_last_click = None
+        self._disk_scanned = False
+
+        self.settings = load_settings()
+        self.theme_mode = self.settings.get("theme", "system")  # system / light / dark
+        self.pal = DARK if self._resolve_dark() else LIGHT
+
+        self.style = ttk.Style(self)
+        try:
+            self.style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        self._build_ui()
+        self._bind_keys()
+        self.apply_theme()
+        self._update_heading_arrows()
+
+        cached, ts = load_cache()
+        if cached:
+            self._set_programs(cached)
+            self._set_status(f"已从缓存加载 {len(cached)} 个程序（{time.strftime('%H:%M:%S', time.localtime(ts))}），后台刷新中…")
+        else:
+            self._set_status("正在扫描已安装程序…")
+        self.refresh_async()
+
+    # ---------- 主题 ----------
+    def _resolve_dark(self):
+        if self.theme_mode == "dark":
+            return True
+        if self.theme_mode == "light":
+            return False
+        return system_is_dark()
+
+    def apply_theme(self):
+        pal = self.pal = DARK if self._resolve_dark() else LIGHT
+        st = self.style
+        self.configure(bg=pal["bg"])
+        st.configure(".", background=pal["bg"], foreground=pal["fg"], fieldbackground=pal["field_bg"])
+        st.configure("TFrame", background=pal["bg"])
+        st.configure("TLabel", background=pal["bg"], foreground=pal["fg"])
+        st.configure("Muted.TLabel", background=pal["bg"], foreground=pal["muted"])
+        st.configure("Stats.TLabel", background=pal["bg"], foreground=pal["fg"])
+        st.configure("TLabelframe", background=pal["bg"], bordercolor=pal["border"], lightcolor=pal["bg"], darkcolor=pal["bg"])
+        st.configure("TLabelframe.Label", background=pal["bg"], foreground=pal["fg"])
+        st.configure("TPanedwindow", background=pal["bg"])
+        st.configure("TButton", background=pal["btn_bg"], foreground=pal["btn_fg"], bordercolor=pal["border"],
+                     lightcolor=pal["btn_bg"], darkcolor=pal["btn_bg"], focuscolor=pal["select_bg"], padding=(10, 4))
+        st.map("TButton",
+               background=[("disabled", pal["bg"]), ("pressed", pal["btn_pressed"]), ("active", pal["btn_active"])],
+               foreground=[("disabled", pal["muted"])])
+        st.configure("Danger.TButton", background=pal["btn_bg"], foreground=pal["risky_fg"])
+        st.map("Danger.TButton",
+               background=[("disabled", pal["bg"]), ("pressed", pal["btn_pressed"]), ("active", pal["btn_active"])],
+               foreground=[("disabled", pal["muted"]), ("active", pal["risky_fg"])])
+        st.configure("TEntry", fieldbackground=pal["field_bg"], foreground=pal["field_fg"],
+                     insertcolor=pal["fg"], bordercolor=pal["border"], lightcolor=pal["border"], darkcolor=pal["border"])
+        st.configure("TCombobox", fieldbackground=pal["field_bg"], background=pal["btn_bg"], foreground=pal["field_fg"],
+                     arrowcolor=pal["fg"], bordercolor=pal["border"], lightcolor=pal["border"], darkcolor=pal["border"],
+                     selectbackground=pal["field_bg"], selectforeground=pal["field_fg"])
+        st.map("TCombobox",
+               fieldbackground=[("readonly", pal["field_bg"]), ("disabled", pal["bg"])],
+               foreground=[("readonly", pal["field_fg"]), ("disabled", pal["muted"])],
+               selectbackground=[("readonly", pal["field_bg"])], selectforeground=[("readonly", pal["field_fg"])])
+        self.option_add("*TCombobox*Listbox.background", pal["field_bg"])
+        self.option_add("*TCombobox*Listbox.foreground", pal["field_fg"])
+        self.option_add("*TCombobox*Listbox.selectBackground", pal["select_bg"])
+        self.option_add("*TCombobox*Listbox.selectForeground", pal["select_fg"])
+        self.option_add("*TCombobox*Listbox.font", ("Sans", 10))
+        st.configure("Treeview", background=pal["panel"], fieldbackground=pal["panel"], foreground=pal["fg"],
+                     bordercolor=pal["border"], lightcolor=pal["panel"], darkcolor=pal["panel"], rowheight=26)
+        st.map("Treeview", background=[("selected", pal["select_bg"])], foreground=[("selected", pal["select_fg"])])
+        st.configure("Treeview.Heading", background=pal["heading_bg"], foreground=pal["heading_fg"],
+                     bordercolor=pal["border"], lightcolor=pal["heading_bg"], darkcolor=pal["heading_bg"],
+                     font=("Sans", 10, "bold"), padding=(4, 4))
+        st.map("Treeview.Heading", background=[("active", pal["heading_active"])])
+        st.configure("Vertical.TScrollbar", background=pal["btn_bg"], troughcolor=pal["trough"],
+                     bordercolor=pal["border"], arrowcolor=pal["fg"], lightcolor=pal["btn_bg"], darkcolor=pal["btn_bg"])
+        st.map("Vertical.TScrollbar", background=[("active", pal["btn_active"])])
+        st.configure("Horizontal.TProgressbar", background=pal["select_bg"], troughcolor=pal["trough"],
+                     bordercolor=pal["border"], lightcolor=pal["select_bg"], darkcolor=pal["select_bg"])
+        st.configure("TNotebook", background=pal["bg"], bordercolor=pal["border"], tabmargins=(2, 4, 2, 0))
+        st.configure("TNotebook.Tab", background=pal["btn_bg"], foreground=pal["btn_fg"],
+                     bordercolor=pal["border"], padding=(16, 6))
+        st.map("TNotebook.Tab",
+               background=[("selected", pal["panel"]), ("active", pal["btn_active"])],
+               foreground=[("selected", pal["fg"])])
+
+        self.tree.tag_configure("safe", foreground=pal["safe_fg"])
+        self.tree.tag_configure("consider", foreground=pal["fg"])
+        self.tree.tag_configure("risky", foreground=pal["risky_fg"])
+        self.dtree.tag_configure("big", foreground=pal["risky_fg"])
+        self.dtree.tag_configure("mid", foreground=pal["consider_fg"])
+        self.dtree.tag_configure("leaf", foreground=pal["muted"])
+        self.disk_fs_label.configure(bg=pal["bg"], fg=pal["muted"])
+        self.disk_status_label.configure(bg=pal["bg"], fg=pal["fg"])
+        self.disk_hint_label.configure(foreground=pal["muted"])
+        self.detail_label.configure(bg=pal["bg"], fg=pal["fg"])
+        self.status_label.configure(background=pal["bg"], foreground=pal["safe_fg"])
+        self.stats_label.configure(background=pal["bg"], foreground=pal["muted"])
+        self.logo_label.configure(background=pal["bg"], foreground=pal["fg"])
+        if self.logwin and self.logwin.winfo_exists():
+            self.logwin.apply_theme(pal)
+
+    def on_theme_change(self, *_):
+        mapping = {"跟随系统": "system", "浅色": "light", "深色": "dark"}
+        mode = mapping.get(self.theme_var.get(), "system")
+        self.theme_mode = mode
+        self.settings["theme"] = mode
+        save_settings(self.settings)
+        self.apply_theme()
+        self._render()
+
+    # ---------- UI 构建 ----------
+    def _build_ui(self):
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True)
+        self.tab_programs = ttk.Frame(self.notebook)
+        self.tab_disk = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_programs, text="程序管理")
+        self.notebook.add(self.tab_disk, text="磁盘占用")
+        self._build_program_tab(self.tab_programs)
+        self._build_disk_tab(self.tab_disk)
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+    def _build_disk_tab(self, parent):
+        top = ttk.Frame(parent, padding=(12, 10, 12, 6))
+        top.pack(fill="x")
+        ttk.Label(top, text="扫描目录").pack(side="left")
+        self.disk_root_var = tk.StringVar(value="/")
+        self.disk_root_box = ttk.Combobox(
+            top, textvariable=self.disk_root_var, width=26,
+            values=["/", HOME, "/usr", "/var", "/opt", "/tmp", "/home"])
+        self.disk_root_box.pack(side="left", padx=(6, 6))
+        self.disk_root_box.bind("<Return>", lambda e: self.disk_scan())
+        ttk.Button(top, text="浏览…", command=self.disk_browse).pack(side="left")
+        self.btn_disk_scan = ttk.Button(top, text="扫描", command=self.disk_scan)
+        self.btn_disk_scan.pack(side="left", padx=(6, 0))
+        self.btn_disk_stop = ttk.Button(top, text="停止", command=self.disk_stop, state="disabled")
+        self.btn_disk_stop.pack(side="left", padx=(6, 0))
+        self.theme_box2 = ttk.Combobox(top, textvariable=self.theme_var, values=["跟随系统", "浅色", "深色"],
+                                       state="readonly", width=8)
+        self.theme_box2.pack(side="right")
+        self.theme_box2.bind("<<ComboboxSelected>>", self.on_theme_change)
+        ttk.Label(top, text="主题").pack(side="right", padx=(0, 4))
+
+        info = ttk.Frame(parent, padding=(14, 0, 14, 4))
+        info.pack(fill="x")
+        self.disk_fs_var = tk.StringVar(value="选择目录后点击「扫描」，将按大小分层列出各级目录与文件的磁盘占用")
+        self.disk_status_var = tk.StringVar(value="尚未扫描")
+        self.disk_usage_bar = ttk.Progressbar(info, mode="determinate", length=150, maximum=100)
+        self.disk_usage_bar.pack(side="right", padx=(8, 0))
+        self.disk_status_label = tk.Label(info, textvariable=self.disk_status_var, bg=self.pal["bg"], fg=self.pal["fg"])
+        self.disk_status_label.pack(side="right")
+        self.disk_fs_label = tk.Label(info, textvariable=self.disk_fs_var, bg=self.pal["bg"], fg=self.pal["muted"], anchor="w")
+        self.disk_fs_label.pack(side="left", fill="x", expand=True)
+
+        tree_wrap = ttk.Frame(parent, padding=(12, 4, 12, 4))
+        tree_wrap.pack(fill="both", expand=True)
+        cols = ("dsize", "dbar", "dfiles", "dpath")
+        self.dtree = ttk.Treeview(tree_wrap, columns=cols, show="tree headings", selectmode="browse")
+        self.dtree.heading("#0", text="名称（同级按大小降序）", anchor="w")
+        self.dtree.heading("dsize", text="大小", anchor="e")
+        self.dtree.heading("dbar", text="占比", anchor="w")
+        self.dtree.heading("dfiles", text="文件数", anchor="e")
+        self.dtree.heading("dpath", text="完整路径", anchor="w")
+        self.dtree.column("#0", width=330, anchor="w", stretch=False)
+        self.dtree.column("dsize", width=96, anchor="e", stretch=False)
+        self.dtree.column("dbar", width=170, anchor="w", stretch=False)
+        self.dtree.column("dfiles", width=84, anchor="e", stretch=False)
+        self.dtree.column("dpath", width=380, anchor="w", stretch=True)
+        vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.dtree.yview)
+        self.dtree.configure(yscrollcommand=vsb.set)
+        self.dtree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.dtree.bind("<<TreeviewOpen>>", self._disk_on_open)
+        self.dtree.bind("<<TreeviewSelect>>", lambda e: self._set_disk_buttons())
+        self.dtree.bind("<ButtonRelease-1>", self._disk_on_click)
+        self.dtree.bind("<Double-Button-1>", lambda e: "break")
+
+        bottom = ttk.Frame(parent, padding=(12, 4, 12, 10))
+        bottom.pack(fill="x")
+        self.btn_disk_delete = ttk.Button(bottom, text="删除所选", style="Danger.TButton",
+                                          command=self.disk_delete, state="disabled")
+        self.btn_disk_delete.pack(side="left")
+        self.btn_disk_open = ttk.Button(bottom, text="打开位置", command=self.disk_open_location, state="disabled")
+        self.btn_disk_open.pack(side="left", padx=(8, 0))
+        self.btn_disk_copy = ttk.Button(bottom, text="复制路径", command=self.disk_copy_path, state="disabled")
+        self.btn_disk_copy.pack(side="left", padx=(8, 0))
+        self.disk_hint_label = ttk.Label(bottom, text="单击目录行或箭头即可展开/折叠 · 红色为占用较大的项目",
+                                         foreground=self.pal["muted"])
+        self.disk_hint_label.pack(side="right")
+
+    def _build_program_tab(self, parent):
+        top = ttk.Frame(parent, padding=(12, 10, 12, 6))
+        top.pack(fill="x")
+        self.logo_label = tk.Label(top, text="🔍", bg=self.pal["bg"], fg=self.pal["fg"])
+        self.logo_label.pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *a: self._schedule_filter())
+        self.entry = ttk.Entry(top, textvariable=self.search_var, font=("Sans", 11))
+        self.entry.pack(side="left", fill="x", expand=True, padx=(6, 10))
+        ttk.Label(top, text="类型").pack(side="left")
+        self.type_var = tk.StringVar(value="全部")
+        self.type_box = ttk.Combobox(top, textvariable=self.type_var, values=["全部", "APT", "Flatpak", "Snap", "本地"],
+                                     state="readonly", width=7)
+        self.type_box.pack(side="left", padx=(4, 8))
+        self.type_box.bind("<<ComboboxSelected>>", lambda e: self._render())
+        ttk.Label(top, text="分类").pack(side="left")
+        self.cat_var = tk.StringVar(value="全部")
+        self.cat_box = ttk.Combobox(top, textvariable=self.cat_var, values=["全部", "可安全清理", "用户考虑项", "风险项"],
+                                    state="readonly", width=9)
+        self.cat_box.pack(side="left", padx=(4, 8))
+        self.cat_box.bind("<<ComboboxSelected>>", lambda e: self._render())
+        ttk.Label(top, text="主题").pack(side="left")
+        mode_label = {"system": "跟随系统", "light": "浅色", "dark": "深色"}.get(self.theme_mode, "跟随系统")
+        self.theme_var = tk.StringVar(value=mode_label)
+        self.theme_box = ttk.Combobox(top, textvariable=self.theme_var, values=["跟随系统", "浅色", "深色"],
+                                      state="readonly", width=8)
+        self.theme_box.pack(side="left", padx=(4, 8))
+        self.theme_box.bind("<<ComboboxSelected>>", self.on_theme_change)
+        self.btn_refresh = ttk.Button(top, text="刷新", command=self.refresh_async)
+        self.btn_refresh.pack(side="left")
+
+        stats = ttk.Frame(parent, padding=(14, 0, 14, 4))
+        stats.pack(fill="x")
+        self.stats_var = tk.StringVar(value="")
+        self.stats_label = tk.Label(stats, textvariable=self.stats_var, bg=self.pal["bg"], fg=self.pal["muted"], anchor="w")
+        self.stats_label.pack(side="left", fill="x", expand=True)
+        self.btn_invert = ttk.Button(stats, text="反选", command=self.invert_visible)
+        self.btn_invert.pack(side="right", padx=(6, 0))
+        self.btn_clear = ttk.Button(stats, text="取消全选", command=self.clear_checked)
+        self.btn_clear.pack(side="right", padx=(6, 0))
+        self.btn_all = ttk.Button(stats, text="全选", command=self.select_all_visible)
+        self.btn_all.pack(side="right", padx=(6, 0))
+
+        body = ttk.Panedwindow(parent, orient="vertical")
+        body.pack(fill="both", expand=True, padx=12, pady=(4, 4))
+
+        table_wrap = ttk.Frame(body)
+        body.add(table_wrap, weight=4)
+        cols = ("check", "name", "type", "cat", "version", "size", "desc")
+        self.tree = ttk.Treeview(table_wrap, columns=cols, show="headings", selectmode="extended")
+        self.headings = {"check": "☐", "name": "名称", "type": "类型", "cat": "分类",
+                         "version": "版本", "size": "占用", "desc": "说明 / 来源"}
+        widths = {"check": 42, "name": 240, "type": 68, "cat": 94, "version": 130, "size": 88, "desc": 330}
+        for c in cols:
+            cmd = (self.toggle_all_visible if c == "check" else (lambda cc=c: self._sort_by(cc)))
+            self.tree.heading(c, text=self.headings[c], command=cmd)
+            self.tree.column(c, width=widths[c], anchor="center" if c == "check" else ("e" if c == "size" else "w"),
+                             stretch=(c in ("name", "desc")), minwidth=30)
+        vsb = ttk.Scrollbar(table_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._on_select())
+        self.tree.bind("<Double-Button-1>", lambda e: self.show_details())
+        self.tree.bind("<ButtonPress-1>", self._on_tree_press, add="+")
+        self.tree.bind("<B1-Motion>", self._on_tree_drag, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_release, add="+")
+
+        detail_wrap = ttk.LabelFrame(body, text="程序详情", padding=8)
+        body.add(detail_wrap, weight=1)
+        self.detail_var = tk.StringVar(value="选择一行查看详情")
+        self.detail_label = tk.Label(detail_wrap, textvariable=self.detail_var, justify="left", anchor="nw",
+                                     wraplength=1020, bg=self.pal["bg"], fg=self.pal["fg"])
+        self.detail_label.pack(fill="both", expand=True)
+
+        bottom = ttk.Frame(parent, padding=(12, 4, 12, 10))
+        bottom.pack(fill="x")
+        self.btn_detail = ttk.Button(bottom, text="详情", command=self.show_details)
+        self.btn_detail.pack(side="left")
+        self.btn_uninstall = ttk.Button(bottom, text="卸载", command=lambda: self._act("remove"))
+        self.btn_uninstall.pack(side="left", padx=(8, 0))
+        self.btn_complete = ttk.Button(bottom, text="完全卸载", command=lambda: self._act("complete"))
+        self.btn_complete.pack(side="left", padx=(8, 0))
+        self.btn_force = ttk.Button(bottom, text="强制删除", command=lambda: self._act("force"), style="Danger.TButton")
+        self.btn_force.pack(side="left", padx=(8, 0))
+        self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=120)
+        self.progress.pack(side="right", padx=(8, 0))
+        self.status_var = tk.StringVar(value="就绪")
+        self.status_label = tk.Label(bottom, textvariable=self.status_var, bg=self.pal["bg"], fg=self.pal["safe_fg"])
+        self.status_label.pack(side="right")
+        self._update_buttons()
+
+    def _typing(self):
+        try:
+            return self.focus_get() is self.entry
+        except tk.TclError:
+            return False
+
+    def _bind_keys(self):
+        self.bind("<Control-f>", lambda e: (self.entry.focus_set(), self.entry.select_range(0, "end")))
+        self.bind("<F5>", lambda e: self.refresh_async())
+        self.bind("<Delete>", lambda e: None if self._typing() else self._act("remove"))
+        self.bind("<space>", lambda e: None if self._typing() else self._toggle_checked_rows())
+        self.bind("<Control-a>", lambda e: None if self._typing() else self._select_all_rows())
+
+    def _update_heading_arrows(self):
+        arrow = " ▼" if self.sort_desc else " ▲"
+        for c, label in self.headings.items():
+            if c == "check":
+                continue
+            self.tree.heading(c, text=label + (arrow if c == self.sort_col else ""))
+
+    # ---------- 数据与渲染 ----------
+    def _set_programs(self, programs):
+        self.programs = programs
+        self._render()
+
+    def _schedule_filter(self):
+        if hasattr(self, "_filter_job") and self._filter_job:
+            try:
+                self.after_cancel(self._filter_job)
+            except Exception:  # noqa: BLE001
+                pass
+        self._filter_job = self.after(80, self._render)
+
+    def _render(self):
+        q = self.search_var.get().strip().lower()
+        tf = self.type_var.get()
+        cf = self.cat_var.get()
+        progs = self.programs
+        if tf != "全部":
+            want = {"APT": "apt", "Flatpak": "flatpak", "Snap": "snap", "本地": "local"}.get(tf)
+            progs = [p for p in progs if p["type"] == want]
+        if cf != "全部":
+            want_cat = {"可安全清理": "safe", "用户考虑项": "consider", "风险项": "risky"}.get(cf)
+            progs = [p for p in progs if p.get("cat") == want_cat]
+        if q:
+            progs = [p for p in progs if q in p["name"].lower() or q in p["id"].lower() or q in p["desc"].lower()]
+        col = self.sort_col
+        if col == "size":
+            progs = sorted(progs, key=lambda p: p["size"], reverse=self.sort_desc)
+        elif col == "type":
+            progs = sorted(progs, key=lambda p: (p["type"], p["name"].lower()), reverse=self.sort_desc)
+        elif col == "cat":
+            progs = sorted(progs, key=lambda p: (CAT_ORDER.get(p.get("cat"), 9), p["name"].lower()), reverse=self.sort_desc)
+        elif col == "version":
+            progs = sorted(progs, key=lambda p: p["version"].lower(), reverse=self.sort_desc)
+        elif col == "desc":
+            progs = sorted(progs, key=lambda p: p["desc"].lower(), reverse=self.sort_desc)
+        else:
+            progs = sorted(progs, key=lambda p: p["name"].lower(), reverse=self.sort_desc)
+        self.filtered = progs
+        tree = self.tree
+        tree.delete(*tree.get_children())
+        for i, p in enumerate(progs):
+            cat = p.get("cat", "consider")
+            box = "☑" if self._key(p) in self.checked else "☐"
+            tree.insert("", "end", iid=str(i), values=(
+                box, p["name"], TYPE_LABEL.get(p["type"], p["type"]), CAT_LABEL.get(cat, cat), p["version"],
+                human_size(p["size"]), p["desc"],
+            ), tags=(cat,))
+        tree.yview_moveto(0)
+
+        self.checked &= {self._key(p) for p in self.programs}
+        total_size = sum(p["size"] for p in self.programs)
+        cat_counts = {"safe": 0, "consider": 0, "risky": 0}
+        for p in self.programs:
+            cat_counts[p.get("cat", "consider")] = cat_counts.get(p.get("cat", "consider"), 0) + 1
+        self._base_stats = (
+            f"共 {len(self.programs)} 个程序，总占用 {human_size(total_size)}　|　"
+            f"可安全清理 {cat_counts['safe']} · 用户考虑项 {cat_counts['consider']} · 风险项 {cat_counts['risky']}"
+            + (f"　|　筛选结果 {len(progs)} 个" if (q or tf != "全部" or cf != "全部") else "")
+        )
+        self._refresh_checked_info()
+        self._on_select()
+
+    def _sort_by(self, col):
+        if self.sort_col == col:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col = col
+            self.sort_desc = False
+        self._update_heading_arrows()
+        self._render()
+
+    # ---------- 勾选 / 多选（WizTree 风格） ----------
+    def _key(self, p):
+        return f"{p['type']}:{p['id']}"
+
+    def _row_program(self, iid):
+        try:
+            return self.filtered[int(iid)]
+        except (ValueError, IndexError, TypeError):
+            return None
+
+    def _set_row_checked(self, iid, state, refresh=True):
+        p = self._row_program(iid)
+        if not p:
+            return
+        key = self._key(p)
+        if state:
+            self.checked.add(key)
+        else:
+            self.checked.discard(key)
+        try:
+            self.tree.set(iid, "check", "☑" if state else "☐")
+        except tk.TclError:
+            pass
+        if refresh:
+            self._refresh_checked_info()
+
+    def _on_tree_press(self, event):
+        self._drag_check = None
+        self._drag_applied = set()
+        region = self.tree.identify_region(event.x, event.y)
+        col = self.tree.identify_column(event.x)
+        row = self.tree.identify_row(event.y)
+        if region == "cell" and col == "#1" and row:
+            p = self._row_program(row)
+            if not p:
+                return "break"
+            if (event.state & 0x0001) and self._check_anchor:  # Shift+点击：连选区间
+                ids = list(self.tree.get_children())
+                if self._check_anchor in ids and row in ids:
+                    anchor_prog = self._row_program(self._check_anchor)
+                    if anchor_prog:
+                        target = self._key(anchor_prog) in self.checked
+                        i0, i1 = ids.index(self._check_anchor), ids.index(row)
+                        for iid in ids[min(i0, i1): max(i0, i1) + 1]:
+                            self._set_row_checked(iid, target, refresh=False)
+                        self._refresh_checked_info()
+                self._drag_applied.add(row)
+                return "break"
+            target = self._key(p) not in self.checked
+            self._drag_check = target          # 按住拖动可连续刷选
+            self._drag_applied = {row}
+            self._check_anchor = row
+            self._set_row_checked(row, target)
+            return "break"
+        if region == "cell" and col != "#1":
+            self._check_anchor = None
+        return None
+
+    def _on_tree_drag(self, event):
+        if self._drag_check is None:
+            return None
+        row = self.tree.identify_row(event.y)
+        if row and row not in self._drag_applied:
+            self._drag_applied.add(row)
+            self._set_row_checked(row, self._drag_check)
+        return "break"
+
+    def _on_tree_release(self, event):
+        self._drag_check = None
+        self._drag_applied = set()
+        return None
+
+    def _toggle_checked_rows(self):
+        for iid in self.tree.selection():
+            p = self._row_program(iid)
+            if p:
+                self._set_row_checked(iid, self._key(p) not in self.checked)
+
+    def _select_all_rows(self):
+        self.tree.selection_set(self.tree.get_children())
+
+    def select_all_visible(self):
+        for iid in self.tree.get_children():
+            self._set_row_checked(iid, True, refresh=False)
+        self._refresh_checked_info()
+
+    def clear_checked(self):
+        self.checked.clear()
+        for iid in self.tree.get_children():
+            try:
+                self.tree.set(iid, "check", "☐")
+            except tk.TclError:
+                pass
+        self._refresh_checked_info()
+
+    def invert_visible(self):
+        for iid in self.tree.get_children():
+            p = self._row_program(iid)
+            if p:
+                self._set_row_checked(iid, self._key(p) not in self.checked, refresh=False)
+        self._refresh_checked_info()
+
+    def toggle_all_visible(self):
+        iids = self.tree.get_children()
+        if not iids:
+            return
+        all_checked = all(self._row_program(i) and self._key(self._row_program(i)) in self.checked for i in iids)
+        for iid in iids:
+            self._set_row_checked(iid, not all_checked, refresh=False)
+        self._refresh_checked_info()
+
+    def _refresh_checked_info(self):
+        n = len(self.checked)
+        size = sum(p["size"] for p in self.programs if self._key(p) in self.checked)
+        extra = f"　|　已勾选 {n} 项（{human_size(size)}）" if n else ""
+        self.stats_var.set(self._base_stats + extra)
+        iids = self.tree.get_children()
+        all_checked = bool(iids) and all(
+            self._row_program(i) and self._key(self._row_program(i)) in self.checked for i in iids)
+        try:
+            self.tree.heading("check", text="☑" if all_checked else "☐")
+        except tk.TclError:
+            pass
+        self._update_buttons()
+
+    def _target_programs(self):
+        """批量操作对象：优先取勾选的程序，否则取当前选中的行。"""
+        if self.checked:
+            return [p for p in self.programs if self._key(p) in self.checked]
+        out = []
+        for iid in self.tree.selection():
+            p = self._row_program(iid)
+            if p:
+                out.append(p)
+        return out
+
+    def _selected_program(self):
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        return self._row_program(sel[0])
+
+    def _on_select(self):
+        p = self._selected_program()
+        if p:
+            cat = p.get("cat", "consider")
+            note = ""
+            nsel = len(self.tree.selection())
+            if nsel > 1:
+                note = f"    （已选择 {nsel} 行）"
+            self.detail_var.set(
+                f"名称: {p['name']}    类型: {TYPE_LABEL.get(p['type'], p['type'])}    版本: {p['version']}    "
+                f"占用: {human_size(p['size'])}{note}\n"
+                f"分类: {CAT_LABEL.get(cat, cat)}（{p.get('why', '')}）\n"
+                f"标识: {p['id']}    说明: {p['desc']}"
+            )
+        else:
+            self.detail_var.set("选择一行查看详情，或点击左侧复选框勾选多个程序")
+        self._update_buttons()
+
+    def _update_buttons(self):
+        n = len(self._target_programs())
+        state = "normal" if (n and not self.busy) else "disabled"
+        self.btn_uninstall.configure(state=state, text=f"卸载 ({n})" if n > 1 else "卸载")
+        self.btn_complete.configure(state=state, text=f"完全卸载 ({n})" if n > 1 else "完全卸载")
+        self.btn_force.configure(state=state, text=f"强制删除 ({n})" if n > 1 else "强制删除")
+        self.btn_detail.configure(state="normal" if (self._selected_program() and not self.busy) else "disabled")
+        self.btn_refresh.configure(state="disabled" if self.busy else "normal")
+        for b in (self.btn_all, self.btn_clear, self.btn_invert):
+            b.configure(state="disabled" if self.busy else "normal")
+
+    def _set_status(self, text):
+        self.status_var.set(text)
+
+    def _set_busy(self, busy):
+        self.busy = busy
+        if busy:
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+        self._update_buttons()
+
+    # ---------- 对话框 ----------
+    def ask_confirm(self, title, text, danger=False):
+        dlg = ThemedDialog(self, self.pal, title, text, [
+            ("确定", True, "Danger.TButton" if danger else "TButton"),
+            ("取消", False, "TButton"),
+        ])
+        self.wait_window(dlg)
+        return bool(dlg.result)
+
+    def show_info(self, title, text):
+        dlg = ThemedDialog(self, self.pal, title, text, [("关闭", True, "TButton")])
+        self.wait_window(dlg)
+
+    # ---------- 刷新 ----------
+    def refresh_async(self):
+        if self.busy:
+            return
+        self._set_busy(True)
+        self._set_status("正在刷新…")
+        t0 = time.time()
+
+        def work():
+            try:
+                progs = collect_all()
+                save_cache(progs)
+                self.queue.append(("refresh", progs, time.time() - t0))
+            except Exception as e:  # noqa: BLE001
+                self.queue.append(("error", str(e)))
+            self.after(0, self._poll_queue)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(100, self._poll_queue)
+
+    def _poll_queue(self):
+        while self.queue:
+            item = self.queue.pop(0)
+            kind = item[0]
+            if kind == "refresh":
+                progs, elapsed = item[1], item[2]
+                self._set_busy(False)
+                self._set_programs(progs)
+                self._set_status(f"已刷新：{len(progs)} 个程序，用时 {elapsed * 1000:.0f} ms")
+            elif kind == "error":
+                self._set_busy(False)
+                self._set_status(f"刷新失败: {item[1]}")
+            elif kind == "log":
+                if self.logwin and self.logwin.winfo_exists():
+                    self.logwin.append(item[1])
+            elif kind == "done":
+                self._set_busy(False)
+                if self.logwin and self.logwin.winfo_exists():
+                    self.logwin.done()
+                self._set_status(item[2])
+                self.refresh_async()
+        if self.busy:
+            self.after(100, self._poll_queue)
+
+    # ---------- 详情 ----------
+    def show_details(self):
+        p = self._selected_program()
+        if not p:
+            return
+        extra = ""
+        if p["type"] == "apt":
+            r = run(["dpkg-query", "-W", "-f=${Package}\\n${Version}\\n${Installed-Size}\\n${Section}\\n${Maintainer}\\n${Description}\\n", p["id"]], timeout=30)
+            extra = r.stdout.strip()
+        elif p["type"] == "flatpak":
+            r = run(["flatpak", "info", p["id"]], timeout=30)
+            extra = "\n".join(r.stdout.splitlines()[:14])
+        elif p["type"] == "local":
+            extra = f"可执行文件: {p['id']}"
+            if p.get("extra"):
+                extra += f"\n菜单项: {p['extra']}"
+        cat = p.get("cat", "consider")
+        txt = (
+            f"名称: {p['name']}\n类型: {TYPE_LABEL.get(p['type'], p['type'])}\n标识: {p['id']}\n"
+            f"版本: {p['version']}\n占用: {human_size(p['size'])}\n"
+            f"分类: {CAT_LABEL.get(cat, cat)}（{p.get('why', '')}）\n说明: {p['desc']}\n"
+        )
+        if extra:
+            txt += "\n" + extra
+        self.show_info(f"程序详情 - {p['name']}", txt)
+
+    # ---------- 磁盘占用（QDirStat 风格） ----------
+    def _on_tab_changed(self, event=None):
+        try:
+            idx = self.notebook.index(self.notebook.select())
+        except Exception:  # noqa: BLE001
+            return
+        if idx == 1 and not self._disk_scanned and not self.disk_busy and not self.disk_deleting:
+            self.disk_scan(self.disk_root_var.get())
+
+    def disk_browse(self):
+        d = filedialog.askdirectory(parent=self, initialdir=self.disk_root_var.get() or "/",
+                                    title="选择要扫描的目录")
+        if d:
+            self.disk_root_var.set(d)
+            self.disk_scan(d)
+
+    def disk_scan(self, root=None):
+        if self.disk_busy or self.disk_deleting:
+            return
+        root = (root or self.disk_root_var.get() or "/").strip()
+        if root.startswith("~"):
+            root = os.path.expanduser(root)
+        if not os.path.isdir(root):
+            self.show_info("目录不存在", f"找不到目录：\n{root}")
+            return
+        root = os.path.normpath(root)
+        self.disk_root_var.set(root)
+        self._disk_scan_id += 1
+        scan_id = self._disk_scan_id
+        self.disk_busy = True
+        self._disk_proc_holder = []
+        self._disk_progress = {"count": 0, "t0": time.time(), "root": root}
+        self.disk_status_var.set(f"正在扫描 {root} …")
+        self._update_disk_fs(root)
+        self._set_disk_buttons()
+
+        def work():
+            try:
+                root_node, stats = du_scan(
+                    root, progress=lambda n: self._disk_progress.__setitem__("count", n),
+                    proc_holder=self._disk_proc_holder)
+                self.dqueue.append(("done", scan_id, root_node, stats))
+            except Exception as e:  # noqa: BLE001
+                self.dqueue.append(("error", scan_id, str(e)))
+            self.after(0, self._disk_poll)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(150, self._disk_poll)
+
+    def disk_stop(self):
+        if not self.disk_busy:
+            return
+        self._disk_scan_id += 1  # 使当前扫描结果失效
+        try:
+            if self._disk_proc_holder:
+                self._disk_proc_holder[0].terminate()
+        except Exception:  # noqa: BLE001
+            pass
+        self.disk_busy = False
+        self.disk_status_var.set("已停止扫描")
+        self._set_disk_buttons()
+
+    def _disk_poll(self):
+        while self.dqueue:
+            item = self.dqueue.pop(0)
+            kind = item[0]
+            if kind == "done":
+                _, scan_id, root_node, stats = item
+                if scan_id != self._disk_scan_id:
+                    continue
+                self.disk_busy = False
+                self._disk_scanned = True
+                self._disk_show_tree(root_node, stats)
+            elif kind == "error":
+                _, scan_id, msg = item
+                if scan_id != self._disk_scan_id:
+                    continue
+                self.disk_busy = False
+                self.disk_status_var.set("扫描失败")
+                self.show_info("扫描失败", msg)
+            elif kind == "deleted":
+                _, path, ok, err = item
+                self.disk_deleting = False
+                if ok:
+                    self.disk_status_var.set(f"已删除: {path}")
+                    self.disk_scan(self.disk_root_var.get())
+                else:
+                    self.disk_status_var.set("删除失败")
+                    self.show_info("删除失败", f"无法删除：\n{path}\n\n{err}")
+                self._set_disk_buttons()
+        if self.disk_busy:
+            p = self._disk_progress
+            self.disk_status_var.set(
+                f"正在扫描 {p['root']} … 已发现 {p['count']:,} 项，用时 {time.time() - p['t0']:.1f} s")
+            self.after(200, self._disk_poll)
+
+    def _update_disk_fs(self, root):
+        info = df_info(root)
+        if not info:
+            self.disk_fs_var.set(f"扫描根目录: {root}（无法读取文件系统信息）")
+            self.disk_usage_bar.configure(value=0)
+            return
+        self.disk_fs_var.set(
+            f"文件系统 {info['fs']}（{info['target']}）　总 {human_size(info['total'])} · "
+            f"已用 {human_size(info['used'])} · 可用 {human_size(info['avail'])} · 使用率 {info['pcent']}%"
+        )
+        self.disk_usage_bar.configure(value=info["pcent"])
+
+    def _disk_show_tree(self, root_node, stats):
+        self._droot = root_node
+        self._dnodes = {}
+        self._dpopulated = set()
+        self.dtree.delete(*self.dtree.get_children())
+        iid = root_node["path"]
+        self._dnodes[iid] = root_node
+        self.dtree.insert("", "end", iid=iid, text=root_node["name"], open=True,
+                          values=(human_size(root_node["size"]), pct_bar(100.0),
+                                  f"{root_node['files']:,}", root_node["path"]), tags=("big",))
+        self._disk_insert_children(root_node)
+        self.disk_status_var.set(f"扫描完成：{stats['count']:,} 项，用时 {stats['elapsed']:.1f} s")
+        self._set_disk_buttons()
+
+    def _disk_insert_children(self, node):
+        parent_iid = node["path"]
+        if parent_iid in self._dpopulated:
+            return
+        self._dpopulated.add(parent_iid)
+        children = sorted(node.get("children", []), key=lambda c: c["size"], reverse=True)
+        total = max(self._droot["size"] if self._droot else 1, 1)
+        for c in children:
+            iid = c["path"]
+            self._dnodes[iid] = c
+            pct = c["size"] * 100.0 / total
+            if not c["dir"]:
+                tags = ("leaf",)
+            elif pct >= 20:
+                tags = ("big",)
+            elif pct >= 5:
+                tags = ("mid",)
+            else:
+                tags = ()
+            self.dtree.insert(parent_iid, "end", iid=iid, text=c["name"],
+                              values=(human_size(c["size"]), pct_bar(pct),
+                                      f"{c['files']:,}", c["path"]), tags=tags)
+
+    def _disk_on_open(self, event=None):
+        iid = self.dtree.focus()
+        if not iid:
+            sel = self.dtree.selection()
+            iid = sel[0] if sel else ""
+        node = self._dnodes.get(iid)
+        if node and node.get("dir"):
+            self._disk_insert_children(node)
+        self._set_disk_buttons()
+
+    def _disk_on_click(self, event):
+        """单击目录行即可展开/折叠（箭头点击由默认绑定处理）。"""
+        region = self.dtree.identify_region(event.x, event.y)
+        if region not in ("tree", "cell"):
+            return
+        if self.dtree.identify_element(event.x, event.y) == "indicator":
+            return
+        row = self.dtree.identify_row(event.y)
+        if not row:
+            return
+        node = self._dnodes.get(row)
+        if not node or not node.get("dir"):
+            return
+        now = event.time
+        if self._disk_last_click and self._disk_last_click[0] == row and now - self._disk_last_click[1] < 400:
+            self._disk_last_click = (row, now)   # 双击只切换一次
+            return
+        self._disk_last_click = (row, now)
+        if self.dtree.item(row, "open"):
+            self.dtree.item(row, open=False)
+        else:
+            self._disk_insert_children(node)
+            self.dtree.item(row, open=True)
+        self._set_disk_buttons()
+
+    def _disk_selected_node(self):
+        iid = self.dtree.focus()
+        if not iid:
+            sel = self.dtree.selection()
+            iid = sel[0] if sel else ""
+        return self._dnodes.get(iid) if iid else None
+
+    def _set_disk_buttons(self, *_):
+        node = self._disk_selected_node()
+        has = node is not None
+        busy = self.disk_busy or self.disk_deleting
+        self.btn_disk_scan.configure(state="disabled" if busy else "normal")
+        self.btn_disk_stop.configure(state="normal" if self.disk_busy else "disabled")
+        for b in (self.btn_disk_open, self.btn_disk_copy, self.btn_disk_delete):
+            b.configure(state="normal" if (has and not busy) else "disabled")
+
+    def disk_delete(self):
+        node = self._disk_selected_node()
+        if not node or self.disk_busy or self.disk_deleting:
+            return
+        path = node["path"]
+        if path == "/" or (self._droot and path == self._droot["path"]):
+            self.show_info("无法删除", "不能删除系统根目录 / 或当前正在扫描的根目录。\n请先选择其他扫描根目录。")
+            return
+        text = (
+            f"确定要永久删除以下{'目录' if node['dir'] else '文件'}吗？\n\n{path}\n\n"
+            f"大小: {human_size(node['size'])}　文件数: {node['files']:,}\n\n删除后不可恢复！"
+        )
+        if not self.ask_confirm("确认删除", text, danger=True):
+            return
+        self.disk_deleting = True
+        self.disk_status_var.set(f"正在删除 {path} …")
+        self._set_disk_buttons()
+
+        def work():
+            ok = False
+            err = ""
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+                ok = True
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+                r = run(PRIV + ["rm", "-rf", "--", path], timeout=600)
+                ok = r.returncode == 0
+                if not ok:
+                    err = (r.stderr or r.stdout or err).strip()
+            self.dqueue.append(("deleted", path, ok, err))
+            self.after(0, self._disk_poll)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(100, self._disk_poll)
+
+    def disk_open_location(self):
+        node = self._disk_selected_node()
+        if not node:
+            return
+        path = node["path"]
+        target = path if node["dir"] else os.path.dirname(path)
+        try:
+            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.disk_status_var.set(f"已打开: {target}")
+        except Exception as e:  # noqa: BLE001
+            self.show_info("打开失败", str(e))
+
+    def disk_copy_path(self):
+        node = self._disk_selected_node()
+        if not node:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(node["path"])
+            self.disk_status_var.set(f"已复制路径: {node['path']}")
+        except tk.TclError:
+            pass
+
+    # ---------- 卸载 ----------
+    def _act(self, mode):
+        targets = self._target_programs()
+        if not targets or self.busy:
+            return
+        label = {"remove": "卸载", "complete": "完全卸载", "force": "强制删除"}[mode]
+        extra = {
+            "remove": "将执行常规卸载，可能保留配置文件。",
+            "complete": "将卸载并清除配置、残留与数据（不可恢复）。",
+            "force": "将绕过卸载脚本强制删除程序及其文件（不可恢复，可能导致依赖异常）。",
+        }[mode]
+        n = len(targets)
+        total_size = sum(p["size"] for p in targets)
+        cats = {"safe": 0, "consider": 0, "risky": 0}
+        for p in targets:
+            cats[p.get("cat", "consider")] = cats.get(p.get("cat", "consider"), 0) + 1
+        risky = [p for p in targets if p.get("cat") == "risky"]
+        if n == 1:
+            p = targets[0]
+            cat = p.get("cat", "consider")
+            warn = ""
+            if cat == "risky":
+                warn = "\n\n⚠ 该项被归类为「风险项」：" + p.get("why", "") + "。建议不要删除。"
+            text = (
+                f"确定要{label}「{p['name']}」吗？\n\n标识: {p['id']}\n类型: {TYPE_LABEL.get(p['type'], p['type'])}　"
+                f"占用: {human_size(p['size'])}\n分类: {CAT_LABEL.get(cat, cat)}\n\n{extra}{warn}"
+            )
+        else:
+            lines = [f"- {p['name']}（{TYPE_LABEL.get(p['type'], p['type'])}，{human_size(p['size'])}，"
+                     f"{CAT_LABEL.get(p.get('cat', 'consider'), '')}）" for p in targets[:12]]
+            if n > 12:
+                lines.append(f"… 等共 {n} 项")
+            warn = ""
+            if risky:
+                warn = f"\n\n⚠ 其中 {len(risky)} 项被归类为「风险项」，删除可能影响系统或其他程序，请谨慎确认。"
+            text = (
+                f"确定要批量{label}选中的 {n} 个程序吗？\n\n" + "\n".join(lines) +
+                f"\n\n共 {n} 项，占用 {human_size(total_size)}　|　可安全清理 {cats['safe']} · 用户考虑项 {cats['consider']} · 风险项 {cats['risky']}"
+                f"\n\n{extra}{warn}"
+            )
+        if not self.ask_confirm(f"确认{label}", text, danger=(mode == "force" or bool(risky))):
+            return
+        self._set_busy(True)
+        self._set_status(f"正在{label} {n} 个程序…")
+        if self.logwin and self.logwin.winfo_exists():
+            self.logwin.destroy()
+        title = f"{label} - {targets[0]['name']}" if n == 1 else f"批量{label}（{n} 项）"
+        self.logwin = LogWindow(self, self.pal, title)
+        for p in targets[:50]:
+            self.logwin.append(f"目标: {p['name']} ({p['id']})  类型: {TYPE_LABEL.get(p['type'], p['type'])}  占用: {human_size(p['size'])}")
+        progs = [dict(p) for p in targets]
+
+        def log(line):
+            self.queue.append(("log", line))
+            self.after(0, self._poll_queue)
+
+        def work():
+            try:
+                ok = uninstall_programs(progs, mode, log)
+            except Exception as e:  # noqa: BLE001
+                log(f"异常: {e}")
+                ok = False
+            log("成功" if ok else "完成（部分步骤返回非零）")
+            self.queue.append(("done", ok, f"{label}完成: {n} 个程序"))
+            self.after(0, self._poll_queue)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(100, self._poll_queue)
+
+
+def main():
+    try:
+        app = AppManager()
+    except tk.TclError as e:
+        print(f"无法打开图形界面: {e}", file=sys.stderr)
+        sys.exit(1)
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

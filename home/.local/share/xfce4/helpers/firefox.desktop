@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Icon=firefox
+Type=X-XFCE-Helper
+Name=Firefox
+Name[zh_CN]=Firefox 网络浏览器
+StartupNotify=false
+X-XFCE-Binaries=flatpak;
+X-XFCE-Category=WebBrowser
+X-XFCE-Commands=flatpak run org.mozilla.firefox;
+X-XFCE-CommandsWithParameter=flatpak run org.mozilla.firefox "%s";

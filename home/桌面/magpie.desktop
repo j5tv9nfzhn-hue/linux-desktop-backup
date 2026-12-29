@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Magpie
+Exec="/home/__USER__/Applications/magpie-linux-amd64"
+Icon=magpie
+Terminal=false
+Categories=Utility;

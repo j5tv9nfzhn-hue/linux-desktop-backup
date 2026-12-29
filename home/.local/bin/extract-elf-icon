@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""从 ELF 可执行文件里提取内嵌的方形 PNG 图标（取最大且非空的一张），保存为 512x512 PNG。
+用法: extract-elf-icon <可执行文件> <输出.png>  -> 成功时打印图标尺寸并返回 0，否则返回 1"""
+import sys, re, io
+from PIL import Image
+
+def main():
+    if len(sys.argv) < 3:
+        return 1
+    src, out = sys.argv[1], sys.argv[2]
+    try:
+        data = open(src, "rb").read()
+    except Exception:
+        return 1
+    best = None
+    for m in re.finditer(b"\x89PNG\r\n\x1a\n", data):
+        s = m.start()
+        if s + 33 >= len(data):
+            continue
+        w = int.from_bytes(data[s+16:s+20], "big")
+        h = int.from_bytes(data[s+20:s+24], "big")
+        if not (32 <= w <= 1024 and 32 <= h <= 1024):
+            continue
+        if abs(w - h) > max(w, h) * 0.2:
+            continue
+        end = data.find(b"IEND", s)
+        if end < 0 or end - s > 3_000_000:
+            continue
+        try:
+            im = Image.open(io.BytesIO(data[s:end+8])).convert("RGBA")
+        except Exception:
+            continue
+        px = list(im.resize((32, 32)).getdata())
+        nz = sum(1 for r, g, b, a in px if a > 10 and (r + g + b) > 30)
+        if nz < 50:
+            continue
+        score = w * h
+        if best is None or score > best[0]:
+            best = (score, im)
+    if best is None:
+        return 1
+    im = best[1]
+    if im.size[0] > 512:
+        im = im.resize((512, 512), Image.LANCZOS)
+    im.save(out)
+    print(im.size[0])
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

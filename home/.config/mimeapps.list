@@ -1,0 +1,22 @@
+[Default Applications]
+x-scheme-handler/clash=clash-verge.desktop;
+x-scheme-handler/clash-verge=clash-verge.desktop;
+x-scheme-handler/capy=ai.capy.desktop.url-handler.desktop
+application/x-executable=com.zorin.exec-guard.linux.desktop
+x-scheme-handler/magpie=magpie.desktop
+application/x-shellscript=run-shell-in-terminal.desktop
+text/x-shellscript=run-shell-in-terminal.desktop
+for=org.mozilla.firefox.desktop
+x-scheme-handler/http=org.mozilla.firefox.desktop
+x-scheme-handler/https=org.mozilla.firefox.desktop
+text/html=org.mozilla.firefox.desktop
+application/xhtml+xml=org.mozilla.firefox.desktop
+application/xml=org.mozilla.firefox.desktop
+x-scheme-handler/about=org.mozilla.firefox.desktop
+x-scheme-handler/unknown=org.mozilla.firefox.desktop
+
+[Added Associations]
+application/x-executable=com.zorin.exec-guard.linux.desktop;
+x-scheme-handler/clash=clash-verge.desktop;
+x-scheme-handler/clash-verge=clash-verge.desktop;
+application/json=org.gnome.TextEditor.desktop;

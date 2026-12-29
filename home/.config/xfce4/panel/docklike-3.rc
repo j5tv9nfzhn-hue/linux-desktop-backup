@@ -1,0 +1,8 @@
+[user]
+showPreviews=true
+indicatorStyle=3
+inactiveIndicatorStyle=4
+indicatorColorFromTheme=true
+keyComboActive=true
+middleButtonBehavior=1
+pinned=thunar;

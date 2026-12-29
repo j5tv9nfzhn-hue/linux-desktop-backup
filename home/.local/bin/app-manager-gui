@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""应用安装与快捷方式（Tkinter 图形界面）
+支持：安装 AppImage、安装独立可执行文件（ELF）、为已安装的应用创建桌面快捷方式。
+用法：
+  app-manager-gui            打开图形界面
+  app-manager-gui <文件>     按文件类型直接处理（供文件管理器右键调用）
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+HOME = os.path.expanduser("~")
+BIN = os.path.join(HOME, ".local", "bin")
+APP_DIR = os.path.join(HOME, "Applications")
+APPS_DIR = os.path.join(HOME, ".local", "share", "applications")
+ICON_DIR = os.path.join(HOME, ".local", "share", "icons", "hicolor", "512x512", "apps")
+
+
+def desktop_dir():
+    try:
+        out = subprocess.check_output(["xdg-user-dir", "DESKTOP"], stderr=subprocess.DEVNULL, text=True).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return os.path.join(HOME, "Desktop")
+
+
+DESKTOP_DIR = desktop_dir()
+
+
+def ensure_dirs():
+    for d in (APP_DIR, APPS_DIR, ICON_DIR, DESKTOP_DIR):
+        os.makedirs(d, exist_ok=True)
+
+
+def is_elf(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def trust_desktop(path):
+    try:
+        subprocess.run(["gio", "set", path, "metadata::trusted", "true"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def update_db():
+    try:
+        subprocess.run(["update-desktop-database", APPS_DIR],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def install_appimage(path):
+    """调用 appimage-install 完成解包、图标与快捷方式创建。"""
+    script = os.path.join(BIN, "appimage-install")
+    if not os.path.exists(script):
+        return False, "找不到 appimage-install 脚本"
+    r = subprocess.run([script, path], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or "安装失败").strip()
+    return True, "已安装并创建桌面快捷方式：\n" + os.path.basename(path)
+
+
+def pretty_name(base):
+    name = base
+    for suffix in ("-linux-amd64", "-linux-x86_64", "-linux-x64", "-linux-arm64", ".bin"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    if name:
+        name = name[0].upper() + name[1:]
+    return name
+
+
+def install_binary(path):
+    """安装独立可执行文件（ELF）：移动到 ~/Applications 并创建菜单项和桌面快捷方式。"""
+    if not is_elf(path):
+        return False, "这个文件不是 Linux 可执行程序（ELF）。"
+    ensure_dirs()
+    base = os.path.basename(path)
+    dest = os.path.join(APP_DIR, base)
+    if os.path.abspath(path) != os.path.abspath(dest):
+        shutil.move(path, dest)
+    os.chmod(dest, 0o755)
+    stem = base
+    for suffix in ("-linux-amd64", "-linux-x86_64", "-linux-x64", "-linux-arm64", ".bin"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+    pretty = pretty_name(base)
+    icon = "application-x-executable"
+    extractor = os.path.join(BIN, "extract-elf-icon")
+    icon_out = os.path.join(ICON_DIR, stem + ".png")
+    if os.path.exists(extractor):
+        try:
+            r = subprocess.run([extractor, dest, icon_out], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0 and os.path.exists(icon_out):
+                icon = stem
+        except Exception:
+            pass
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={pretty}\n"
+        f'Exec="{dest}"\n'
+        f"Icon={icon}\n"
+        "Terminal=false\n"
+        "Categories=Utility;\n"
+    )
+    desk = os.path.join(APPS_DIR, stem + ".desktop")
+    with open(desk, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.chmod(desk, 0o755)
+    desk_copy = os.path.join(DESKTOP_DIR, stem + ".desktop")
+    shutil.copyfile(desk, desk_copy)
+    os.chmod(desk_copy, 0o755)
+    trust_desktop(desk_copy)
+    update_db()
+    return True, f"已安装并创建桌面快捷方式：\n{pretty}"
+
+
+def make_shortcut(path):
+    """把 .desktop 文件复制到桌面并设为可信。"""
+    ensure_dirs()
+    out = os.path.join(DESKTOP_DIR, os.path.basename(path))
+    try:
+        shutil.copyfile(path, out)
+        os.chmod(out, 0o755)
+        trust_desktop(out)
+        return True, "已创建桌面快捷方式：\n" + os.path.basename(path)
+    except Exception as e:
+        return False, f"无法创建快捷方式：{path}\n{e}"
+
+
+def handle_file(path):
+    low = path.lower()
+    if low.endswith(".appimage"):
+        return install_appimage(path)
+    if low.endswith(".desktop"):
+        return make_shortcut(path)
+    if is_elf(path):
+        return install_binary(path)
+    return False, "支持：AppImage、独立可执行文件（ELF）、.desktop 文件。"
+
+
+def app_dirs():
+    """所有可能存放 .desktop 的应用目录（含 Flatpak / Snap 导出目录）。"""
+    dirs = [APPS_DIR]
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+    dirs.append(os.path.join(data_home, "flatpak", "exports", "share", "applications"))
+    for d in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":"):
+        if d:
+            dirs.append(os.path.join(d, "applications"))
+    dirs += [
+        "/var/lib/flatpak/exports/share/applications",
+        "/var/lib/snapd/desktop/applications",
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    ]
+    out, seen = [], set()
+    for d in dirs:
+        rd = os.path.realpath(d)
+        if rd not in seen and os.path.isdir(d):
+            seen.add(rd)
+            out.append(d)
+    return out
+
+
+def list_installed_apps():
+    """返回 [(显示名, .desktop 路径)]，跳过 NoDisplay=true。"""
+    items = []
+    seen_files, seen_names = set(), set()
+    for d in app_dirs():
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".desktop") or fn in seen_files:
+                continue
+            p = os.path.join(d, fn)
+            try:
+                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                    txt = f.read()
+            except OSError:
+                continue
+            if any(line.strip() == "NoDisplay=true" for line in txt.splitlines()):
+                continue
+            name = None
+            for line in txt.splitlines():
+                if line.startswith("Name="):
+                    name = line.split("=", 1)[1].strip()
+                    break
+            if not name or name in seen_names:
+                continue
+            seen_files.add(fn)
+            seen_names.add(name)
+            items.append((name, p))
+    items.sort(key=lambda x: x[0].lower())
+    return items
+
+
+class AppManager(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("应用安装与快捷方式")
+        self.geometry("640x420")
+        self.minsize(560, 360)
+        ensure_dirs()
+
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        head = ttk.Frame(self, padding=(16, 14, 16, 6))
+        head.pack(fill="x")
+        ttk.Label(head, text="应用安装与快捷方式", font=("Sans", 14, "bold")).pack(anchor="w")
+        ttk.Label(head, text="安装 AppImage / 独立可执行文件，或为已安装的应用创建桌面快捷方式。",
+                  foreground="#555").pack(anchor="w", pady=(4, 0))
+
+        body = ttk.Frame(self, padding=(16, 6, 16, 6))
+        body.pack(fill="both", expand=True)
+
+        card1 = ttk.LabelFrame(body, text="安装程序", padding=10)
+        card1.pack(fill="x", pady=(0, 10))
+        ttk.Label(card1, text="支持 AppImage 与独立可执行文件（如 magpie-linux-amd64）。").pack(anchor="w")
+        ttk.Button(card1, text="选择程序文件并安装…", command=self.on_install).pack(anchor="w", pady=(8, 0))
+
+        card2 = ttk.LabelFrame(body, text="为已安装的应用创建桌面快捷方式", padding=10)
+        card2.pack(fill="both", expand=True)
+        row = ttk.Frame(card2)
+        row.pack(fill="both", expand=True)
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *a: self.refresh_apps())
+        ttk.Entry(row, textvariable=self.search_var).pack(fill="x", pady=(0, 6))
+        list_wrap = ttk.Frame(row)
+        list_wrap.pack(fill="both", expand=True)
+        self.listbox = tk.Listbox(list_wrap, height=10, exportselection=False)
+        sb = ttk.Scrollbar(list_wrap, orient="vertical", command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=sb.set)
+        self.listbox.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.listbox.bind("<Double-Button-1>", lambda e: self.on_shortcut())
+        ttk.Button(card2, text="为所选应用创建桌面快捷方式", command=self.on_shortcut).pack(anchor="w", pady=(8, 0))
+
+        self.status = tk.StringVar(value="就绪")
+        bar = ttk.Frame(self, padding=(16, 4, 16, 10))
+        bar.pack(fill="x")
+        ttk.Label(bar, textvariable=self.status, foreground="#1a6b1a").pack(anchor="w")
+
+        self.apps = []
+        self.refresh_apps()
+
+    def refresh_apps(self):
+        q = self.search_var.get().strip().lower()
+        self.apps = [(n, p) for n, p in list_installed_apps() if not q or q in n.lower() or q in os.path.basename(p).lower()]
+        self.listbox.delete(0, "end")
+        for n, p in self.apps:
+            self.listbox.insert("end", n)
+
+    def report(self, ok, msg):
+        self.status.set(msg.replace("\n", " "))
+        if ok:
+            messagebox.showinfo("完成", msg, parent=self)
+        else:
+            messagebox.showerror("失败", msg, parent=self)
+
+    def on_install(self):
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="选择要安装的程序",
+            filetypes=[
+                ("程序文件", "*.AppImage *.appimage *linux-amd64 *linux-x86_64 *linux-x64 *linux-arm64"),
+                ("所有文件", "*"),
+            ],
+        )
+        if not path:
+            return
+        ok, msg = handle_file(path)
+        self.report(ok, msg)
+
+    def on_shortcut(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在列表中选择一个应用。", parent=self)
+            return
+        name, path = self.apps[sel[0]]
+        ok, msg = make_shortcut(path)
+        self.report(ok, msg)
+
+
+def main():
+    if len(sys.argv) >= 2 and os.path.isfile(sys.argv[1]):
+        ok, msg = handle_file(sys.argv[1])
+        # 带参数时供文件管理器调用：尽量用图形提示，失败则退回 stderr
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            if ok:
+                messagebox.showinfo("完成", msg, parent=root)
+            else:
+                messagebox.showerror("失败", msg, parent=root)
+            root.destroy()
+        except Exception:
+            print(msg, file=sys.stderr if not ok else sys.stdout)
+        sys.exit(0 if ok else 1)
+    try:
+        AppManager().mainloop()
+    except tk.TclError as e:
+        print(f"无法打开图形界面: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

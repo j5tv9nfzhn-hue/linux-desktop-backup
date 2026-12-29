@@ -1,0 +1,21 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<actions>
+  <action>
+    <icon>system-software-install</icon>
+    <patterns>*</patterns>
+    <name>安装 / 创建桌面快捷方式</name>
+    <unique-id>1700000001-1</unique-id>
+    <command>/home/__USER__/.local/bin/app-manager-gui %f</command>
+    <description>AppImage / 独立可执行文件：移到 ~/Applications 并创建快捷方式；.desktop：复制到桌面</description>
+    <other-files />
+  </action>
+  <action>
+    <icon>utilities-terminal</icon>
+    <patterns>*</patterns>
+    <name>打开终端</name>
+    <unique-id>1700000002-1</unique-id>
+    <command>xfce4-terminal --working-directory=%f</command>
+    <description>在当前位置打开终端</description>
+    <directories />
+  </action>
+<action><icon>utilities-terminal</icon><patterns>*.sh</patterns><name>在终端中运行</name><unique-id>1700000003-1</unique-id><command>xfce4-terminal --hold --working-directory=%d -x bash %f</command><description>在新终端窗口中运行该脚本，结束后保留窗口</description><other-files /></action></actions>

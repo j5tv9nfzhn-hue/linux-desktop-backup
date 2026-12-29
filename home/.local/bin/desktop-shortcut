@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# desktop-shortcut — 给已安装的应用（.deb 等）创建桌面快捷方式（带图标）
+# 用法: desktop-shortcut <应用名 | xxx.desktop>
+set -euo pipefail
+
+if [ $# -lt 1 ]; then echo "用法: desktop-shortcut <应用名|xxx.desktop>" >&2; exit 1; fi
+q="$1"
+DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+mkdir -p "$DESKTOP_DIR"
+
+found=""
+for d in "$HOME/.local/share/applications" /usr/share/applications; do
+  [ -d "$d" ] || continue
+  if [ -f "$d/$q" ]; then found="$d/$q"; break; fi
+  if [ -f "$d/$q.desktop" ]; then found="$d/$q.desktop"; break; fi
+  while IFS= read -r f; do
+    n="$(grep -m1 '^Name=' "$f" | cut -d= -f2- || true)"
+    if [ "${n,,}" = "${q,,}" ]; then found="$f"; break; fi
+  done < <(find "$d" -maxdepth 1 -name '*.desktop')
+  [ -n "$found" ] && break
+done
+
+if [ -z "$found" ]; then
+  echo "没找到应用: $q" >&2
+  echo "可用的应用:" >&2
+  for d in "$HOME/.local/share/applications" /usr/share/applications; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*.desktop; do
+      [ -f "$f" ] || continue
+      grep -q '^NoDisplay=true' "$f" && continue
+      n="$(grep -m1 '^Name=' "$f" | cut -d= -f2- || true)"
+      [ -n "$n" ] && echo "  $n  ($(basename "$f"))" >&2
+    done
+  done
+  exit 1
+fi
+
+out="$DESKTOP_DIR/$(basename "$found")"
+cp -f "$found" "$out"
+chmod +x "$out"
+gio set "$out" metadata::trusted true 2>/dev/null || true
+echo "桌面快捷方式: $out"

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# appimage-install — 把 AppImage 收进 ~/Applications，并自动创建菜单项 + 桌面快捷方式（带图标）
+# 用法: appimage-install <文件.AppImage>
+set -euo pipefail
+
+if [ $# -lt 1 ]; then
+  echo "用法: appimage-install <文件.AppImage>" >&2
+  exit 1
+fi
+
+src="$(realpath "$1")"
+if [ ! -f "$src" ]; then echo "找不到文件: $1" >&2; exit 1; fi
+
+APP_DIR="$HOME/Applications"
+DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+APPS_DIR="$HOME/.local/share/applications"
+ICON_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
+mkdir -p "$APP_DIR" "$APPS_DIR" "$ICON_DIR" "$DESKTOP_DIR"
+
+base="$(basename "$src")"
+dest="$APP_DIR/$base"
+if [ "$src" != "$dest" ]; then
+  mv "$src" "$dest"
+fi
+chmod +x "$dest"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+( cd "$tmp" && "$dest" --appimage-extract >/dev/null 2>&1 ) || true
+root="$tmp/squashfs-root"
+if [ ! -d "$root" ]; then echo "解包失败: $dest" >&2; exit 1; fi
+
+desk="$(find "$root" -maxdepth 1 -name '*.desktop' | head -1)"
+if [ -z "$desk" ]; then echo "AppImage 里没有 .desktop 文件" >&2; exit 1; fi
+desk_name="$(basename "$desk" .desktop)"
+
+icon_name="$(grep -m1 '^Icon=' "$desk" | cut -d= -f2- || true)"
+[ -n "$icon_name" ] || icon_name="$desk_name"
+icon_file=""
+if [ -e "$root/.DirIcon" ]; then icon_file="$(readlink -f "$root/.DirIcon")"; fi
+if [ -z "$icon_file" ] || [ ! -f "$icon_file" ]; then
+  icon_file="$(find "$root" -type f \( -name "${icon_name}.png" -o -name "${icon_name}.svg" -o -name "${icon_name}.xpm" \) | head -1 || true)"
+fi
+if [ -n "$icon_file" ] && [ -f "$icon_file" ]; then
+  ext="${icon_file##*.}"
+  cp -f "$icon_file" "$ICON_DIR/${icon_name}.${ext}"
+fi
+
+out="$APPS_DIR/$desk_name.desktop"
+{
+  echo "[Desktop Entry]"
+  echo "Type=Application"
+  grep -E '^(Name|Name\[|Comment|Comment\[|Categories|MimeType|StartupWMClass|Terminal|GenericName|Keywords)=' "$desk" || true
+  echo "Exec=\"$dest\" %U"
+  echo "Icon=$icon_name"
+  echo "X-AppImage-Path=$dest"
+} > "$out"
+chmod +x "$out"
+
+cp -f "$out" "$DESKTOP_DIR/$desk_name.desktop"
+chmod +x "$DESKTOP_DIR/$desk_name.desktop"
+gio set "$DESKTOP_DIR/$desk_name.desktop" metadata::trusted true 2>/dev/null || true
+update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+
+echo "已安装: $dest"
+echo "菜单项: $out"
+echo "桌面快捷方式: $DESKTOP_DIR/$desk_name.desktop"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Linux 程序管理器
+Name[en]=Linux Program Manager
+Comment=类似 Geek Uninstaller 的程序管理器：卸载、完全卸载、强制删除与存储占用统计
+Exec=/home/__USER__/.local/bin/linux-app-manager
+Icon=system-software-install
+Terminal=false
+Categories=System;Utility;
+Keywords=uninstall;manager;geek;程序;卸载;
